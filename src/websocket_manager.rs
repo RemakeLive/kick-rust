@@ -29,7 +29,7 @@ pub struct WebSocketManager {
     options: Arc<RwLock<KickWebSocketOptions>>,
     message_buffer: Arc<RwLock<std::collections::VecDeque<String>>>,
     event_handlers: Arc<RwLock<EventHandlers>>,
-    is_manual_disconnect: Arc<RwLock<bool>>,
+    is_manual_disconnect: tokio::sync::watch::Sender<bool>,
     reconnect_timer: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     custom_websocket_url: Arc<RwLock<Option<String>>>,
     custom_websocket_params: Arc<RwLock<Option<HashMap<String, String>>>>,
@@ -72,7 +72,7 @@ impl WebSocketManager {
             options: Arc::new(RwLock::new(options)),
             message_buffer: Arc::new(RwLock::new(std::collections::VecDeque::new())),
             event_handlers: Arc::new(RwLock::new(EventHandlers::default())),
-            is_manual_disconnect: Arc::new(RwLock::new(false)),
+            is_manual_disconnect: tokio::sync::watch::channel(false).0,
             reconnect_timer: Arc::new(RwLock::new(None)),
             custom_websocket_url: Arc::new(RwLock::new(None)),
             custom_websocket_params: Arc::new(RwLock::new(None)),
@@ -90,7 +90,7 @@ impl WebSocketManager {
         }
 
         *self.channel_name.write().await = channel_name.to_string();
-        *self.is_manual_disconnect.write().await = false;
+        self.is_manual_disconnect.send_replace(false);
 
         if let Err(e) = self.perform_connection().await {
             self.handle_connection_error(&e).await;
@@ -139,6 +139,7 @@ impl WebSocketManager {
     /// Setup WebSocket message handlers
     async fn setup_websocket_handlers(&self) -> Result<()> {
         let ws = self.ws.clone();
+        let mut stop = self.is_manual_disconnect.subscribe();
         let channel_id = *self.channel_id.read().await;
         let connection_state = self.connection_state.clone();
         let message_buffer = self.message_buffer.clone();
@@ -155,7 +156,12 @@ impl WebSocketManager {
                 let msg = {
                     let mut ws_lock = ws.lock().await;
                     if let Some(ws_stream) = ws_lock.as_mut() {
-                        ws_stream.next().await
+                        // Release the socket lock on shutdown even if the peer stays silent.
+                        tokio::select! {
+                            biased;
+                            _ = stop.wait_for(|requested| *requested) => break,
+                            message = ws_stream.next() => message,
+                        }
                     } else {
                         break;
                     }
@@ -338,7 +344,7 @@ impl WebSocketManager {
 
     /// Disconnect from the WebSocket
     pub async fn disconnect(&self) -> Result<()> {
-        *self.is_manual_disconnect.write().await = true;
+        self.is_manual_disconnect.send_replace(true);
 
         if let Some(timer) = self.reconnect_timer.write().await.take() {
             timer.abort();
@@ -759,4 +765,31 @@ impl Default for WebSocketManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[tokio::test]
+async fn idle_peer_disconnect() {
+    use tokio::net::TcpListener;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (socket, _) = server.accept().await.unwrap();
+        tokio_tungstenite::accept_async(socket).await.unwrap()
+    });
+    let client = WebSocketManager::new();
+    let (socket, _) = connect_async(url).await.unwrap();
+    let _peer = peer.await.unwrap();
+    *client.ws.lock().await = Some(socket);
+    client.setup_websocket_handlers().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while client.ws.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reader did not acquire lock");
+    tokio::time::timeout(Duration::from_secs(2), client.disconnect())
+        .await
+        .expect("disconnect blocked while peer idle")
+        .unwrap();
 }
