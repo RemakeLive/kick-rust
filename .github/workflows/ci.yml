@@ -19,6 +19,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@f13886b437689e7bf16b327f8ca3bbfcae1ccaab # v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Run tests offline-capable
         run: cargo test --locked
