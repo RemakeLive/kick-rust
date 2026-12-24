@@ -793,3 +793,89 @@ async fn idle_peer_disconnect() {
         .expect("disconnect blocked while peer idle")
         .unwrap();
 }
+
+/// Peer vanishing mid-session without a close frame (TCP EOF) must terminate
+/// the reader within a bounded deadline even when no traffic ever arrives.
+#[tokio::test]
+async fn eof_from_idle_peer_terminates_reader() {
+    use tokio::net::TcpListener;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (socket, _) = server.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        drop(ws);
+    });
+    let client = WebSocketManager::new();
+    let (socket, _) = connect_async(url).await.unwrap();
+    peer.await.unwrap();
+    let terminated = Arc::new(tokio::sync::Notify::new());
+    let signal = terminated.clone();
+    client.on_disconnected(move |_: ()| signal.notify_one()).await;
+    *client.ws.lock().await = Some(socket);
+    client.setup_websocket_handlers().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), terminated.notified())
+        .await
+        .expect("reader did not terminate after peer EOF");
+    assert_eq!(client.get_connection_state().await, ConnectionState::Disconnected);
+}
+
+/// A clean close frame from an otherwise silent peer must terminate the
+/// reader within a bounded deadline.
+#[tokio::test]
+async fn close_frame_from_idle_peer_terminates_reader() {
+    use tokio::net::TcpListener;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (socket, _) = server.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let _ = ws.close(None).await;
+    });
+    let client = WebSocketManager::new();
+    let (socket, _) = connect_async(url).await.unwrap();
+    let terminated = Arc::new(tokio::sync::Notify::new());
+    let signal = terminated.clone();
+    client.on_disconnected(move |_: ()| signal.notify_one()).await;
+    *client.ws.lock().await = Some(socket);
+    client.setup_websocket_handlers().await.unwrap();
+    peer.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), terminated.notified())
+        .await
+        .expect("reader did not terminate after close frame");
+    assert_eq!(client.get_connection_state().await, ConnectionState::Disconnected);
+}
+
+/// Reconnect retries after peer EOF must leave no reader behind: every
+/// re-seeded reader reaches its terminated state within the deadline.
+#[tokio::test]
+async fn retried_readers_all_terminate() {
+    use tokio::net::TcpListener;
+    const CYCLES: usize = 5;
+    let client = WebSocketManager::new();
+    let terminated = Arc::new(tokio::sync::Notify::new());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let signal = terminated.clone();
+    let counter = count.clone();
+    client.on_disconnected(move |_: ()| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        signal.notify_one();
+    }).await;
+    for cycle in 0..CYCLES {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (socket, _) = server.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            drop(ws);
+        });
+        let (socket, _) = connect_async(url).await.unwrap();
+        peer.await.unwrap();
+        *client.ws.lock().await = Some(socket);
+        client.setup_websocket_handlers().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), terminated.notified())
+            .await
+            .unwrap_or_else(|_| panic!("reader from retry {cycle} did not terminate"));
+    }
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), CYCLES);
+}
